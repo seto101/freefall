@@ -325,7 +325,17 @@ mod linux {
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session))
+                    let remote = portal_dbus::RemoteInput::new(session);
+                    Box::new(match target {
+                        // Its own AT-SPI connection: keys wait for the target's window.
+                        Some(t) => {
+                            let mut bus = atspi_dbus::DbusSource::connect()?;
+                            remote.with_focus_check(Box::new(move || {
+                                crate::atspi::target_window_active(&mut bus, t, &ProcProbe)
+                            }))
+                        }
+                        None => remote,
+                    })
                 } else {
                     Box::new(input::ElementsOnly)
                 };

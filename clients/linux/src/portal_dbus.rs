@@ -210,6 +210,12 @@ impl Portal {
         }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
+        if std::env::var_os("FREEFALL_DEBUG_PW").is_some() {
+            eprintln!(
+                "portal: stream node {} type {:?} position {:?} size {:?}",
+                stream.node, stream.source_type, stream.position, stream.size
+            );
+        }
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
             return Err("Private mode needs a window, and a whole screen was picked".into());
         }
@@ -470,13 +476,51 @@ impl Capture for PortalCapture {
 
 /// RemoteDesktop portal input for drive mode (the user allowed it in the
 /// compositor's dialog).
+/// Is the bound target's window the active one (AT-SPI)? Keys are sent to
+/// whatever window is active, so Private-mode keys wait for this.
+pub type FocusCheck = Box<dyn FnMut() -> Result<bool, String>>;
+
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    focus: Option<FocusCheck>,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput { session, focus: None }
+    }
+
+    pub fn with_focus_check(mut self, check: FocusCheck) -> Self {
+        self.focus = Some(check);
+        self
+    }
+}
+
+/// How long the first key of a batch waits for the target to become active
+/// (a click just before it takes a moment to move focus).
+const FOCUS_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Private mode: keys only while the target's window is active, and none
+/// when that can not be checked. Full screen (no target): the user allowed
+/// any app.
+pub fn keys_allowed(target: Option<TargetBinding>, focus: Option<&mut FocusCheck>) -> Result<(), String> {
+    if target.is_none() {
+        return Ok(());
+    }
+    let Some(check) = focus else {
+        return Err("bad_command: keys refused: can not tell whether the target app is focused".into());
+    };
+    let deadline = std::time::Instant::now() + FOCUS_WAIT;
+    loop {
+        if check()? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "bad_command: keys refused: the target app is not the focused window (click into it first)".into(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -497,18 +541,32 @@ impl Input for RemoteInput {
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
         let origin = s.stream.position.unwrap_or([0, 0]);
+        let mut keys_checked = false;
         for op in input::ops(events)? {
+            if matches!(op, Op::Key { .. }) && !keys_checked {
+                keys_allowed(target, self.focus.as_mut())?;
+                keys_checked = true;
+            }
             match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
+                Op::Motion { x, y } => {
+                    if std::env::var_os("FREEFALL_DEBUG_PW").is_some() {
+                        eprintln!(
+                            "portal: pointer to {x:.1},{y:.1} (stream {:.1},{:.1})",
+                            x - origin[0] as f64,
+                            y - origin[1] as f64
+                        );
+                    }
+                    s.notify(
+                        "NotifyPointerMotionAbsolute",
+                        &(
+                            &handle,
+                            Options::new(),
+                            s.stream.node,
+                            x - origin[0] as f64,
+                            y - origin[1] as f64,
+                        ),
+                    )?
+                }
                 Op::Button { button, press } => s.notify(
                     "NotifyPointerButton",
                     &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
@@ -625,6 +683,32 @@ mod tests {
             },
             polls: Mutex::new(0),
         }
+    }
+
+    #[test]
+    fn private_keys_wait_for_the_target_and_fail_closed() {
+        let app = Some(TargetBinding { pid: 1, start_time: 2 });
+        assert!(keys_allowed(None, None).is_ok(), "full screen: any app");
+        assert!(keys_allowed(app, None).is_err(), "no check: no keys");
+        let mut no: FocusCheck = Box::new(|| Ok(false));
+        let t = Instant::now();
+        assert!(
+            keys_allowed(app, Some(&mut no))
+                .unwrap_err()
+                .contains("not the focused window")
+        );
+        assert!(t.elapsed() >= FOCUS_WAIT);
+        let mut n = 0;
+        let mut later: FocusCheck = Box::new(move || {
+            n += 1;
+            Ok(n > 3)
+        });
+        assert!(
+            keys_allowed(app, Some(&mut later)).is_ok(),
+            "focus that arrives in time"
+        );
+        let mut broken: FocusCheck = Box::new(|| Err("bus gone".into()));
+        assert!(keys_allowed(app, Some(&mut broken)).is_err());
     }
 
     #[test]

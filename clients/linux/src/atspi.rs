@@ -46,6 +46,7 @@ pub const ROLE_PASSWORD_TEXT: u32 = 40;
 
 /// AtspiStateType bits used here.
 pub mod state {
+    pub const ACTIVE: u32 = 1;
     pub const ENABLED: u32 = 8;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
@@ -199,6 +200,26 @@ pub fn target_apps(
         }
     }
     Ok(out)
+}
+
+/// Whether one of the target's top-level windows is the active one. On
+/// Wayland a client can not ask the compositor which window has focus, so
+/// this is how Drive keeps keys out of other apps: keys typed while another
+/// window is active land in that window (a confirm answered at the terminal
+/// leaves the terminal active).
+pub fn target_window_active(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+) -> Result<bool, String> {
+    for app in target_apps(src, target, probe)? {
+        for window in src.children(&app)? {
+            if has_state(&src.info(&window)?.states, state::ACTIVE) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 struct Walk<'a> {
@@ -598,6 +619,22 @@ pub mod tests {
         fn start_time(&self, pid: u32) -> Option<u64> {
             self.0.get(&pid).copied()
         }
+    }
+
+    #[test]
+    fn keys_need_the_target_window_active() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7), (20, 9)]));
+        let mut bus = FakeBus::fixture();
+        assert_eq!(target_window_active(&mut bus, target, &probe), Ok(false));
+        // Another app's active window does not count.
+        bus.nodes.get_mut(&obj(":1.9", "/b")).unwrap().0.states[0] |= 1 << state::ACTIVE;
+        assert_eq!(target_window_active(&mut bus, target, &probe), Ok(false));
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().0.states[0] |= 1 << state::ACTIVE;
+        assert_eq!(target_window_active(&mut bus, target, &probe), Ok(true));
+        // A reused pid is not the target.
+        let reused = Alive(HashMap::from([(10, 8)]));
+        assert_eq!(target_window_active(&mut bus, target, &reused), Ok(false));
     }
 
     #[test]

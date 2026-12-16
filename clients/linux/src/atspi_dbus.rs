@@ -172,11 +172,17 @@ impl Source for DbusSource {
         if actions.is_empty() {
             return Err("bad_command: the element has no action".into());
         }
-        let names: HashMap<String, i32> = actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
-            .collect();
+        // GetActions gives localized names (GTK 4 in Spanish: "Pulsar" for
+        // click); GetName gives the untranslated one, which is what the press
+        // list holds. Both are kept, so a toolkit that only fills one works.
+        let mut names: HashMap<String, i32> = HashMap::new();
+        for (i, a) in actions.iter().enumerate() {
+            let i = i as i32;
+            if let Ok(name) = self.call::<_, String>(&o.bus, &o.path, ACTION, "GetName", &(i,)) {
+                names.entry(name.to_lowercase()).or_insert(i);
+            }
+            names.entry(a.0.to_lowercase()).or_insert(i);
+        }
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).
         let index = preferred

@@ -1499,13 +1499,21 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 f = self.ring.newest()
-                return dict(
+                out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                # The target app's element table for this frame, as the planner
+                # sees it: an agent driving through MCP needs the #N ids, since
+                # element commands are the only input Background has on Linux.
+                if self.elements and self.target_app and not self.local:
+                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    if table is not None and table.fits(f.width, f.height):
+                        out["elements"] = table.lines()
+                return out
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
             case "task_status":

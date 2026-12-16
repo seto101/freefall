@@ -42,6 +42,36 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a Response may take: the user may be looking at a picker.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The app id Freefall gives the portal. GNOME refuses GlobalShortcuts to a
+/// host (non-Flatpak) app without one ("An app id is required"), which left
+/// Wayland with no stop shortcut and so no acting mode. It names the desktop
+/// file `run.freefall.Freefall.desktop`, which the compositor may look up.
+/// `FREEFALL_APP_ID` overrides it.
+pub const APP_ID: &str = "run.freefall.Freefall";
+
+/// `org.freedesktop.host.portal.Registry.Register` must be the first portal
+/// call on a connection. It fails on portals older than 1.19 and for sandboxed
+/// apps, which already have an id: both keep working as before, so the error
+/// is only reported in the PipeWire debug output.
+fn register_app_id(conn: &zbus::blocking::Connection) {
+    let id = std::env::var("FREEFALL_APP_ID").unwrap_or_else(|_| APP_ID.to_string());
+    if id.is_empty() {
+        return;
+    }
+    let r = conn.call_method(
+        Some(DESTINATION),
+        OBJECT,
+        Some("org.freedesktop.host.portal.Registry"),
+        "Register",
+        &(id.as_str(), HashMap::<&str, Value>::new()),
+    );
+    if let Err(err) = r
+        && std::env::var_os("FREEFALL_DEBUG_PW").is_some()
+    {
+        eprintln!("portal: app id {id} not registered: {err}");
+    }
+}
+
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
         let conn = zbus::blocking::connection::Builder::session()
@@ -49,6 +79,7 @@ impl Portal {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
+        register_app_id(&conn);
         Ok(Portal { conn, tokens: 0 })
     }
 

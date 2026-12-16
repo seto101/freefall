@@ -50,6 +50,14 @@ fn layout(f: VideoFormat) -> Option<PixelFormat> {
 struct Negotiated {
     format: Option<PixelFormat>,
     size: [u32; 2],
+    frames: u64,
+}
+
+/// `FREEFALL_DEBUG_PW=1` prints the stream's states, the negotiated format
+/// and the first frames to stderr: what to send in a bug report when a
+/// compositor delivers nothing.
+fn debug() -> bool {
+    std::env::var_os("FREEFALL_DEBUG_PW").is_some_and(|v| v != "0")
 }
 
 impl PipeWireFrames {
@@ -94,6 +102,16 @@ impl PipeWireFrames {
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
                         size: [0, 0],
+                        frames: 0,
+                    })
+                    .state_changed(|_, _, old, new| {
+                        // A stream error is always worth saying: without it a
+                        // dead stream looks like a compositor that is slow.
+                        if let pw::stream::StreamState::Error(e) = &new {
+                            eprintln!("pipewire: stream error: {e}");
+                        } else if debug() {
+                            eprintln!("pipewire: stream {old:?} -> {new:?}");
+                        }
                     })
                     .param_changed(|_, n, id, param| {
                         let Some(param) = param else { return };
@@ -104,6 +122,11 @@ impl PipeWireFrames {
                         if info.parse(param).is_ok() {
                             n.format = layout(info.format());
                             n.size = [info.size().width, info.size().height];
+                            if n.format.is_none() {
+                                eprintln!("pipewire: unsupported pixel format {:?}", info.format());
+                            } else if debug() {
+                                eprintln!("pipewire: format {:?} {}x{}", info.format(), n.size[0], n.size[1]);
+                            }
                         }
                     })
                     .process(move |stream, n| {
@@ -117,7 +140,13 @@ impl PipeWireFrames {
                             let c = d.chunk();
                             (c.offset() as usize, c.size() as usize, c.stride())
                         };
-                        let Some(bytes) = d.data() else { return };
+                        let data_type = d.type_();
+                        let Some(bytes) = d.data() else {
+                            if debug() {
+                                eprintln!("pipewire: buffer without mapped data ({data_type:?})");
+                            }
+                            return;
+                        };
                         let [w, h] = n.size;
                         let stride = if stride > 0 { stride as usize } else { w as usize * 4 };
                         let end = offset.saturating_add(size).min(bytes.len());
@@ -137,6 +166,10 @@ impl PipeWireFrames {
                         };
                         if let Ok(mut l) = shared.lock() {
                             *l = Some(frame);
+                        }
+                        n.frames += 1;
+                        if debug() && (n.frames <= 3 || n.frames.is_power_of_two()) {
+                            eprintln!("pipewire: frame {} ({w}x{h}, stride {stride})", n.frames);
                         }
                     })
                     .register();

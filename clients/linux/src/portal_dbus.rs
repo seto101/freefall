@@ -309,6 +309,30 @@ pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
 }
 
+/// How long a grab waits for the compositor's first frame. The stream is
+/// connected just before the session's first capture, and GNOME (mutter)
+/// takes a few hundred milliseconds to negotiate and send it: failing at once
+/// ended every Wayland session before it began.
+pub const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The newest frame, waiting up to `wait` for the first one. Once a frame
+/// has arrived the source always has one, so later grabs never wait.
+pub fn first_frame(frames: &dyn FrameSource, wait: std::time::Duration) -> Result<RawFrame, String> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(f) = frames.latest() {
+            return Ok(f);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "no frame from the compositor after {}s (rerun with FREEFALL_DEBUG_PW=1 to see the PipeWire stream)",
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Capture over a portal stream.
 pub struct PortalCapture {
     session: Rc<PortalSession>,
@@ -366,7 +390,7 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
+        let f = first_frame(self.frames.as_ref(), FIRST_FRAME_WAIT)?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
@@ -525,4 +549,64 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A compositor whose first frame arrives `after` the stream connects.
+    struct Late {
+        ready: Instant,
+        frame: RawFrame,
+        polls: Mutex<u32>,
+    }
+
+    impl FrameSource for Late {
+        fn latest(&self) -> Option<RawFrame> {
+            *self.polls.lock().unwrap() += 1;
+            (Instant::now() >= self.ready).then(|| self.frame.clone())
+        }
+    }
+
+    fn late(after: Duration) -> Late {
+        Late {
+            ready: Instant::now() + after,
+            frame: RawFrame {
+                width: 2,
+                height: 1,
+                stride: 8,
+                format: PixelFormat::BGRX,
+                data: vec![0; 8],
+            },
+            polls: Mutex::new(0),
+        }
+    }
+
+    #[test]
+    fn first_frame_waits_for_a_slow_compositor() {
+        // GNOME: the session starts while the stream is still Paused.
+        let src = late(Duration::from_millis(150));
+        let f = first_frame(&src, Duration::from_secs(2)).unwrap();
+        assert_eq!([f.width, f.height], [2, 1]);
+        assert!(*src.polls.lock().unwrap() > 1, "it polled until the frame came");
+    }
+
+    #[test]
+    fn first_frame_returns_at_once_when_a_frame_is_there() {
+        let src = late(Duration::ZERO);
+        let t = Instant::now();
+        first_frame(&src, Duration::from_secs(2)).unwrap();
+        assert!(t.elapsed() < Duration::from_millis(100));
+        assert_eq!(*src.polls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn first_frame_gives_up_and_says_how_to_debug() {
+        let src = late(Duration::from_secs(60));
+        let e = first_frame(&src, Duration::from_millis(100)).unwrap_err();
+        assert!(e.contains("no frame from the compositor") && e.contains("FREEFALL_DEBUG_PW=1"));
+    }
 }

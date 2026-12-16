@@ -186,6 +186,37 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn a_confirmer_answers_for_the_user() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    c.set_confirmer(Box::new(move |summary, countdown| {
+        seen.borrow_mut().push((summary.to_string(), countdown));
+        summary.contains("hello")
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "summary": "type \"hello\"", "countdown_s": 30}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "summary": "press return (send)", "countdown_s": 30}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+    assert_eq!(asked.borrow().len(), 2);
+    assert_eq!(asked.borrow()[0], ("type \"hello\"".to_string(), 30.0));
+}
+
+#[test]
 fn confirmations_are_denied_and_queries_never_read_other_apps() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);

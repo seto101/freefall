@@ -16,7 +16,7 @@ use crate::backend::Backends;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{Client, ClientConfig, UserMonitor};
+use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +31,11 @@ pub struct Args {
     /// watch and act through the brain, until `--seconds` (0: no limit) or
     /// Esc twice.
     pub stay: bool,
+    /// Set by the binary, never by a flag: the user typed the Drive
+    /// confirmation at the terminal (`confirm_drive`).
+    pub drive_consent: bool,
+    /// Set by the binary from `owner::take_token`.
+    pub owner_token: Option<String>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -42,6 +47,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         stay: false,
+        drive_consent: false,
+        owner_token: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -58,17 +65,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
+    // Drive is parsed here; each client decides whether it offers it and
+    // asks the user (run_with_output refuses it without drive_consent).
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
@@ -134,6 +132,8 @@ pub struct RunHooks {
     /// between brain messages and before every command (Esc twice stops
     /// everything, other input takes over).
     pub user_events: UserMonitor,
+    /// Asks the user about confirm requests; None denies them all.
+    pub confirmer: Option<Confirmer>,
 }
 
 impl RunHooks {
@@ -142,6 +142,7 @@ impl RunHooks {
         RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
+            confirmer: None,
         }
     }
 }
@@ -173,8 +174,13 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode needs the user's consent at the terminal".into());
+    }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.drive_consent;
+    cfg.owner_token = a.owner_token.clone();
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -196,6 +202,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = hooks.confirmer {
+        c.set_confirmer(ask);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
@@ -413,7 +422,14 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        // Drive parses, but runs only with the consent the binary asked for.
+        let drive = parse_args(&s(&["--fake", "--mode", "drive", "--stay"])).unwrap();
+        assert!(!drive.drive_consent && drive.owner_token.is_none());
+        let refused = run_with_output("test", &drive, fakes::backends(None).0, RunHooks::fake(), |_| {});
+        assert_eq!(
+            refused,
+            Err("drive mode needs the user's consent at the terminal".into())
+        );
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(

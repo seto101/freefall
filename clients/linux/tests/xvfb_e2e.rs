@@ -224,10 +224,13 @@ fn xvfb_end_to_end() {
             fake: false,
             seconds: 20,
             stay: false,
+            drive_consent: false,
+            owner_token: None,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
         let hooks = RunHooks {
+            confirmer: None,
             target: real.target.unwrap_or(FAKE_TARGET),
             user_events: freefall_linux::user_monitor(monitor),
         };

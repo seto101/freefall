@@ -28,6 +28,10 @@ tungstenite = { version = "=0.30.0", default-features = false, features = ["hand
 # The brain's deny patterns: regex for the linear-time parts, fancy-regex for
 # the look-around and possessive groups the Python patterns use (backtracking
 # like Python's re, with a backtrack limit; an exceeded limit denies).
+# The owner proof (HMAC-SHA256 over a fresh nonce) with the launcher's brain.
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+getrandom = "=0.4.4"
 regex = { version = "=1.13.2", default-features = false, features = ["std", "unicode", "perf"] }
 fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
 

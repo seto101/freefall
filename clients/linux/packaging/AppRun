@@ -28,8 +28,14 @@ case "${1:-}" in
 esac
 
 if listening; then
+  # A brain this launcher did not start: no owner token, so it grants no
+  # Drive (and a brain started by another launcher refuses this client).
   exec "$CLIENT" "$@"
 fi
+# A fresh owner token for the brain started here and for this client only
+# (public #958): the client proves it, and that brain serves no one else.
+FREEFALL_OWNER_TOKEN=$("$PY" -I -c 'import secrets; print(secrets.token_hex(32))')
+export FREEFALL_OWNER_TOKEN
 ( brain ) &
 BRAIN=$!
 trap 'kill "$BRAIN" 2>/dev/null || true' EXIT INT TERM

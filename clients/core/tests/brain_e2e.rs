@@ -205,6 +205,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         t,
     };
     let hooks = freefall_client_core::runner::RunHooks {
+        confirmer: None,
         target: freefall_client_core::runner::FAKE_TARGET,
         user_events: Box::new(move || {
             polls += 1;

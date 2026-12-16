@@ -97,6 +97,9 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor)?;
     let hooks = RunHooks {
+        // Acting modes ask the user at the terminal; without one, every
+        // confirm is denied as before.
+        confirmer: if a.mode.posts_nothing() { None } else { tty_confirmer() },
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
@@ -113,14 +116,26 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
+    // First, before any thread exists: it leaves the environment here.
+    let owner_token = freefall_client_core::owner::take_token();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let mut a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
+    a.owner_token = owner_token;
+    if a.mode == Mode::Drive && !a.fake {
+        match confirm_drive(&mut std::io::stderr()) {
+            Ok(()) => a.drive_consent = true,
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
@@ -130,6 +145,92 @@ pub fn main() -> i32 {
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+/// Confirm requests answered at the controlling terminal. A thread reads its
+/// lines; each request drops what was typed before it (an old line must not
+/// approve a new action) and waits for an answer until shortly before the
+/// brain gives up. Only "y" or "s" (si) approves.
+pub fn tty_confirmer() -> Option<freefall_client_core::session::Confirmer> {
+    use std::io::BufRead;
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("freefall-confirm".into())
+        .spawn(move || {
+            for line in std::io::BufReader::new(tty).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+    Some(Box::new(move |summary: &str, countdown_s: f64| {
+        while rx.try_recv().is_ok() {}
+        let wait = confirm_wait(countdown_s);
+        eprintln!(
+            "\nFreefall asks: {}\nAllow it? [y/N] ({}s) ",
+            one_line(summary),
+            wait.as_secs()
+        );
+        let answer = rx.recv_timeout(wait).unwrap_or_default();
+        let ok = confirm_answer(&answer);
+        eprintln!("{}", if ok { "allowed" } else { "denied" });
+        ok
+    }))
+}
+
+/// Answer before the brain's countdown ends (it denies on its own then).
+pub fn confirm_wait(countdown_s: f64) -> std::time::Duration {
+    let s = if countdown_s.is_finite() { countdown_s } else { 0.0 };
+    std::time::Duration::from_secs_f64((s - 1.0).clamp(0.0, 120.0))
+}
+
+pub fn confirm_answer(line: &str) -> bool {
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sí")
+}
+
+/// Brain text on one terminal line: no control characters (a summary quotes
+/// app text, which must not move the cursor or fake a prompt).
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect()
+}
+
+/// What the user types to allow Drive. A word, not y/n: a stray Enter or a
+/// pasted script can not give it.
+pub const DRIVE_WORD: &str = "drive";
+
+pub const DRIVE_WARNING: &str = "Drive mode lets the agent move your real mouse and type on your real keyboard, in any app, \
+until this run ends. The compositor will also ask you to allow remote control. On Wayland the agent can not see you take \
+the mouse back: stop it with the stop shortcut you confirm. Only allow it for an agent you trust.";
+
+/// Ask on the controlling terminal (not stdin: a pipe must not answer for
+/// the user). No terminal, no Drive.
+pub fn confirm_drive(out: &mut dyn std::io::Write) -> Result<(), String> {
+    use std::io::BufRead;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .open("/dev/tty")
+        .map_err(|_| "drive mode needs a terminal to confirm it (no /dev/tty)".to_string())?;
+    let _ = writeln!(out, "{DRIVE_WARNING}\nType {DRIVE_WORD} to allow it: ");
+    let _ = out.flush();
+    let mut line = String::new();
+    std::io::BufReader::new(tty)
+        .read_line(&mut line)
+        .map_err(|e| format!("drive confirmation: {e}"))?;
+    drive_answer(&line)
+}
+
+pub fn drive_answer(line: &str) -> Result<(), String> {
+    if line.trim() == DRIVE_WORD {
+        Ok(())
+    } else {
+        Err("drive mode not allowed".into())
+    }
 }
 
 /// The Linux backends for this session.
@@ -288,6 +389,30 @@ mod linux {
 mod tests {
     use super::*;
     use freefall_client_core::protocol::platform_of;
+
+    #[test]
+    fn confirms_need_an_explicit_yes_in_time() {
+        for yes in ["y", "Y\n", " yes ", "s", "si", "Sí"] {
+            assert!(confirm_answer(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "ok", "yy", "drive"] {
+            assert!(!confirm_answer(no), "{no:?}");
+        }
+        assert_eq!(confirm_wait(10.0), std::time::Duration::from_secs(9));
+        assert_eq!(confirm_wait(0.5), std::time::Duration::ZERO);
+        assert_eq!(confirm_wait(f64::NAN), std::time::Duration::ZERO);
+        assert_eq!(confirm_wait(1e9), std::time::Duration::from_secs(120));
+        assert_eq!(one_line("a\x1b[2Jb\nc"), "a [2Jb c");
+    }
+
+    #[test]
+    fn drive_needs_the_exact_word() {
+        assert!(drive_answer("drive\n").is_ok());
+        assert!(drive_answer("  drive  ").is_ok());
+        for no in ["", "\n", "y", "yes", "si", "Drive", "drive mode", "drivee"] {
+            assert!(drive_answer(no).is_err(), "{no:?}");
+        }
+    }
 
     #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {

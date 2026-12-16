@@ -197,6 +197,17 @@ impl Portal {
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        if remote {
+            // The dialog can share the screen and still refuse input (GNOME has
+            // a separate "allow remote interaction" switch). Without this the
+            // first click fails with "Session is not allowed to call
+            // NotifyPointer methods", long after the user left the dialog.
+            let granted = match results.get("devices").map(|v| &**v) {
+                Some(Value::U32(d)) => *d,
+                _ => 0,
+            };
+            portal::require_input_devices(granted)?;
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {

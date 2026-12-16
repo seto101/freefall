@@ -22,6 +22,21 @@ pub const DEVICE_POINTER: u32 = 2;
 /// ScreenCast cursor mode: drawn into the frames (so the model sees it).
 pub const CURSOR_EMBEDDED: u32 = 2;
 
+/// Drive needs both the keyboard and the pointer the RemoteDesktop Start
+/// reply says were granted.
+pub fn require_input_devices(granted: u32) -> Result<(), String> {
+    let want = DEVICE_KEYBOARD | DEVICE_POINTER;
+    if granted & want == want {
+        Ok(())
+    } else {
+        Err(
+            "drive mode: the compositor did not allow remote control of the keyboard and pointer \
+             (in GNOME, turn on \"Allow remote interaction\" in the sharing dialog)"
+                .into(),
+        )
+    }
+}
+
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
 }
@@ -83,6 +98,15 @@ pub fn private_window(stream: &Stream, target: TargetBinding, frame: Option<[u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_needs_keyboard_and_pointer_granted() {
+        assert!(require_input_devices(DEVICE_KEYBOARD | DEVICE_POINTER).is_ok());
+        assert!(require_input_devices(DEVICE_KEYBOARD | DEVICE_POINTER | 4).is_ok());
+        assert!(require_input_devices(0).is_err());
+        assert!(require_input_devices(DEVICE_KEYBOARD).is_err());
+        assert!(require_input_devices(DEVICE_POINTER).is_err());
+    }
 
     #[test]
     fn paths_codes_and_streams() {

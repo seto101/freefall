@@ -61,6 +61,18 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    // TODO(drive): drive stays refused on Windows until (1) a consent flow exists and
+    // (2) the drive fixes from the #55 review have run on a real Windows
+    // desktop: held keys left out of the modifier guard and released on Esc
+    // twice, takeover, a cut-short SendInput and exit (plan::Held,
+    // Input::release_all, Client's Drop); takeover firing while a batch runs
+    // (Client::poll_user before every command); drive points and keys
+    // refused outside the target in Private mode (keys::require_on_target).
+    // All are built and tested with fakes; none has run on Windows yet.
+    if a.mode == freefall_client_core::protocol::Mode::Drive {
+        eprintln!("drive mode needs the app's consent flow, which this headless client does not have");
+        return 2;
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
@@ -79,6 +91,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
+        confirmer: None,
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
@@ -90,6 +103,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
 #[cfg(not(windows))]
 fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
+        confirmer: None,
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
     };

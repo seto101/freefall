@@ -12,3 +12,6 @@ serde.workspace = true
 serde_json.workspace = true
 tungstenite.workspace = true
 freefall-protocol.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+getrandom.workspace = true

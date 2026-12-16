@@ -27,6 +27,9 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub drive_consent: bool,
+    /// The launcher's owner token (`owner::take_token`): proved in
+    /// session.create, and the brain must prove it back.
+    pub owner_token: Option<String>,
     pub confirm: ConfirmPolicy,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
@@ -40,6 +43,7 @@ impl ClientConfig {
             mode: Mode::DryRun,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
+            owner_token: None,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
         }
@@ -48,6 +52,10 @@ impl ClientConfig {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// Asks the user about one confirm.request: the summary and the seconds the
+/// brain waits. `true` only on an explicit yes; silence is a no.
+pub type Confirmer = Box<dyn FnMut(&str, f64) -> bool>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -77,6 +85,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Asks the user about a confirm.request; without one, `cfg.confirm` decides.
+    confirmer: Option<Confirmer>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -106,6 +116,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -153,6 +164,14 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
+        let owner = match &self.cfg.owner_token {
+            Some(token) => {
+                let nonce = crate::owner::nonce()?;
+                let proof = crate::owner::proof(token, crate::owner::APP_ROLE, &nonce);
+                Some((token.clone(), nonce, proof))
+            }
+            None => None,
+        };
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
@@ -167,11 +186,21 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            owner_nonce: owner.as_ref().map(|o| o.1.clone()),
+            owner_proof: owner.as_ref().map(|o| o.2.clone()),
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(BrainEvent::SessionCreated(c)) = self.pump(deadline - Instant::now())? {
+                // A brain that cannot prove the token is not the one our
+                // launcher started (another process on the port): send it
+                // nothing more, least of all input consent.
+                if let Some((token, nonce, _)) = &owner
+                    && !crate::owner::brain_proved(token, nonce, c.owner_proof.as_deref())
+                {
+                    return Err("the brain did not prove the owner token: not the brain this launcher started".into());
+                }
                 return Ok(c);
             }
         }
@@ -320,7 +349,11 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && match self.confirmer.as_mut() {
+                        Some(ask) => ask(&r.summary, r.countdown_s),
+                        None => self.cfg.confirm == ConfirmPolicy::Approve,
+                    };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -492,6 +525,11 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Ask the user about confirm requests (instead of `cfg.confirm`).
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
     }
 
     /// Feed everything the user did since the last poll to the session.

@@ -27,6 +27,10 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Stay connected without a task so another agent (`freefall mcp`) can
+    /// watch and act through the brain, until `--seconds` (0: no limit) or
+    /// Esc twice.
+    pub stay: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +41,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        stay: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,6 +53,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--stay" => a.stay = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -66,11 +72,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.stay && a.text.is_some() {
+        return Err("--stay and --text do not mix: --stay waits for another agent, --text runs one task".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --stay] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -192,6 +200,15 @@ pub fn run_with_output(
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
     let outcome = match &a.text {
+        None if a.stay => {
+            output("connected: waiting for another agent (freefall mcp); Esc twice to stop".into());
+            let start = Instant::now();
+            let budget = match a.seconds {
+                0 => Duration::MAX,
+                s => Duration::from_secs(s),
+            };
+            stay_connected(&mut c, budget, || start.elapsed())
+        }
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -220,6 +237,37 @@ pub fn run_with_output(
         output(format!("released: {}", released.join(", ")));
     }
     outcome
+}
+
+/// Answer the brain with no task of our own: run the commands it forwards
+/// (from `freefall mcp`) and send a fresh frame every second. `Ok` when the
+/// budget runs out or the user pressed Esc twice; an error when the
+/// connection fails.
+fn stay_connected<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    let mut last_frame = Duration::ZERO;
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        c.pump(remaining.min(Duration::from_millis(100)))?;
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
 }
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
@@ -313,6 +361,48 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn stay_keeps_sending_frames_until_the_budget_ends() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        // A task ending does not end the stay: only the budget does.
+        let task = json!({"task_id": 1, "state": "done", "title": "test"});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task))
+            .unwrap();
+        let budget = Duration::from_secs(3);
+        let mut clock = [0, 1, 1, 2, 2].into_iter().map(Duration::from_secs);
+        let outcome = stay_connected(&mut c, budget, || clock.next().unwrap_or(budget));
+        assert_eq!(outcome, Ok(()));
+        // The first frame, then one per second of the stay.
+        assert_eq!(*h.grabs.borrow(), 3);
+    }
+
+    #[test]
+    fn stay_is_its_own_mode() {
+        let a = parse_args(&s(&["--stay", "--seconds", "0"])).unwrap();
+        assert!(a.stay && a.text.is_none() && a.seconds == 0);
+        assert!(!parse_args(&s(&[])).unwrap().stay);
+        assert!(parse_args(&s(&["--stay", "--text", "hi"])).is_err());
     }
 
     #[test]
